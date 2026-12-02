@@ -42,9 +42,10 @@ use crate::{
 const ONLINE_TIMEOUT: Duration = Duration::from_secs(30);
 /// Files imported concurrently; hashing is disk and CPU bound, so more than this just thrashes.
 const IMPORT_PARALLELISM: usize = 4;
-/// How long opening a store may take. iroh-blobs never returns from opening a store whose
-/// database it cannot open (a read-only folder, or one in use by another process), so this is
-/// the backstop that turns such a hang into an error.
+/// How long opening a store may take, including any wait for a node in this process that is
+/// still closing it. iroh-blobs never returns from opening a store whose database it cannot
+/// open (a read-only folder, or one in use by another process), so this is the backstop that
+/// turns such a hang into an error.
 pub(super) const STORE_OPEN_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub(super) fn shut_down() -> IrohError {
@@ -153,10 +154,19 @@ impl NodeInner {
         let Some(running) = self.running.lock().await.take() else {
             return Ok(());
         };
+        // A task, not inline: a caller that stops waiting would otherwise cut the teardown
+        // short and free the folder while the store is still open.
+        self.spawn_teardown(running).await.map_err(with_cause)?
+    }
+
+    fn spawn_teardown(&self, running: Running) -> JoinHandle<Result<(), IrohError>> {
         running.claim.closing();
-        // In-flight fetches hold the endpoint and store; wait them out before closing either.
-        self.fetches.stop_all().await;
-        running.stop().await
+        let fetches = self.fetches.clone();
+        self.runtime.spawn(async move {
+            // In-flight fetches hold the endpoint and store; wait them out before closing either.
+            fetches.stop_all().await;
+            running.stop().await
+        })
     }
 }
 
@@ -165,15 +175,9 @@ impl NodeInner {
 /// If that runtime is gone, the task is dropped unrun, which still releases everything.
 impl Drop for NodeInner {
     fn drop(&mut self) {
-        let Some(running) = self.running.get_mut().take() else {
-            return;
-        };
-        running.claim.closing();
-        let fetches = self.fetches.clone();
-        drop(self.runtime.spawn(async move {
-            fetches.stop_all().await;
-            let _ = running.stop().await;
-        }));
+        if let Some(running) = self.running.get_mut().take() {
+            drop(self.spawn_teardown(running));
+        }
     }
 }
 
@@ -190,9 +194,11 @@ impl BlobNode {
     /// store in `store_dir`. `options: None` means the n0 preset with a fresh secret key.
     /// `options.alpns` is ignored.
     ///
-    /// A store folder can be open in only one node at a time: opening one that another node in
-    /// this process holds fails at once, and opening one that cannot be opened (for example a
-    /// read-only folder) fails after 10 seconds.
+    /// A store folder can be open in only one node at a time. Opening one that a running node in
+    /// this process holds fails at once. Opening one whose node in this process is shutting down
+    /// waits for that node to close it, and fails if that takes more than 10 seconds. Opening
+    /// one that cannot be opened (for example a read-only folder, or one open in another
+    /// process) fails after 10 seconds.
     #[uniffi::constructor(async_runtime = "tokio")]
     pub async fn open(
         store_dir: String,
@@ -212,15 +218,22 @@ impl BlobNode {
         let warm_up = options.warm_up_online;
 
         // The store first, so a store that cannot be opened leaves no endpoint behind.
-        let (store, claim) = open_store(&store_dir).await?;
-        let builder = builder_from_options(options)?.alpns(vec![iroh_blobs::ALPN.to_vec()]);
-        let endpoint = match builder.bind().await {
+        let opened = open_store(&store_dir).await?;
+        let bound = match builder_from_options(options) {
+            Ok(builder) => builder.alpns(vec![iroh_blobs::ALPN.to_vec()]).bind().await,
+            Err(e) => {
+                opened.close().await;
+                return Err(e);
+            }
+        };
+        let endpoint = match bound {
             Ok(endpoint) => endpoint,
             Err(e) => {
-                store.shutdown().await.ok();
+                opened.close().await;
                 return Err(with_cause(e));
             }
         };
+        let (store, claim) = opened.into_parts();
         if warm_up && relays_enabled {
             let ep = endpoint.clone();
             tokio::spawn(async move {
@@ -321,26 +334,65 @@ impl Drop for Reservation<'_> {
     }
 }
 
+/// A store opened for a node that does not exist yet. If the node is never made, the store is
+/// closed before its folder is freed, even when `open` is cancelled.
+struct OpenedStore {
+    parts: Option<(FsStore, StoreClaim)>,
+    runtime: tokio::runtime::Handle,
+}
+
+impl OpenedStore {
+    fn into_parts(mut self) -> (FsStore, StoreClaim) {
+        // Only `close` and `Drop` empty `parts`, and both consume or end the value.
+        self.parts.take().expect("the store is still held")
+    }
+
+    /// Closes the store, then frees its folder, in a task that a cancelled caller cannot stop.
+    fn spawn_close(&mut self) -> Option<JoinHandle<()>> {
+        let (store, claim) = self.parts.take()?;
+        claim.closing();
+        Some(self.runtime.spawn(async move {
+            store.shutdown().await.ok();
+            drop(claim);
+        }))
+    }
+
+    async fn close(mut self) {
+        if let Some(task) = self.spawn_close() {
+            let _ = task.await;
+        }
+    }
+}
+
+/// Spawns rather than awaits, so it needs no runtime on the dropping thread; if the runtime is
+/// gone, the task is dropped unrun, which still releases everything.
+impl Drop for OpenedStore {
+    fn drop(&mut self) {
+        drop(self.spawn_close());
+    }
+}
+
 /// Opens the store in `store_dir`, creating the folder, and claims it for this node.
-async fn open_store(store_dir: &str) -> Result<(FsStore, StoreClaim), IrohError> {
+async fn open_store(store_dir: &str) -> Result<OpenedStore, IrohError> {
     tokio::fs::create_dir_all(store_dir)
         .await
         .map_err(|e| IrohError::msg(format!("cannot create {store_dir}: {e}")))?;
     let dir = tokio::fs::canonicalize(store_dir)
         .await
         .map_err(|e| IrohError::msg(format!("{store_dir}: {e}")))?;
-    let opening = async {
-        let claim = StoreClaim::acquire(dir.clone()).await?;
-        let store = FsStore::load(&dir).await.map_err(|e| {
-            let cause = with_cause(e);
+    // One deadline for both steps, so each failure can say which step it was stuck in.
+    let deadline = tokio::time::Instant::now() + STORE_OPEN_TIMEOUT;
+    let claim = tokio::time::timeout_at(deadline, StoreClaim::acquire(dir.clone()))
+        .await
+        .map_err(|_| {
             IrohError::msg(format!(
-                "cannot open the store in {}: {cause}",
-                dir.display()
+                "the store in {} is still closing in another BlobNode in this process, which did \
+                 not finish within {} seconds",
+                dir.display(),
+                STORE_OPEN_TIMEOUT.as_secs()
             ))
-        })?;
-        Ok((store, claim))
-    };
-    tokio::time::timeout(STORE_OPEN_TIMEOUT, opening)
+        })??;
+    let store = tokio::time::timeout_at(deadline, FsStore::load(&dir))
         .await
         .map_err(|_| {
             IrohError::msg(format!(
@@ -350,6 +402,17 @@ async fn open_store(store_dir: &str) -> Result<(FsStore, StoreClaim), IrohError>
                 STORE_OPEN_TIMEOUT.as_secs()
             ))
         })?
+        .map_err(|e| {
+            let cause = with_cause(e);
+            IrohError::msg(format!(
+                "cannot open the store in {}: {cause}",
+                dir.display()
+            ))
+        })?;
+    Ok(OpenedStore {
+        parts: Some((store, claim)),
+        runtime: tokio::runtime::Handle::current(),
+    })
 }
 
 impl BlobNode {
@@ -604,4 +667,32 @@ async fn flatten_events(
         }
     }
     while requests.join_next().await.is_some() {}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn an_open_that_outwaits_a_closing_holder_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("store");
+        std::fs::create_dir(&store).unwrap();
+        let held = StoreClaim::acquire(store.canonicalize().unwrap())
+            .await
+            .unwrap();
+        held.closing();
+        let opened = tokio::time::timeout(
+            STORE_OPEN_TIMEOUT + Duration::from_secs(5),
+            BlobNode::open(
+                store.to_str().unwrap().to_string(),
+                super::super::tests::local(),
+            ),
+        )
+        .await
+        .expect("an open behind a closing holder hung");
+        let error = opened.err().expect("opened a store another node holds");
+        assert!(error.to_string().contains("still closing"), "{error}");
+        drop(held);
+    }
 }

@@ -21,7 +21,10 @@ use iroh_blobs::{
     Hash,
 };
 use n0_future::StreamExt;
-use tokio::task::{AbortHandle, JoinHandle};
+use tokio::{
+    sync::Notify,
+    task::{AbortHandle, JoinHandle},
+};
 
 use super::{
     dial,
@@ -68,7 +71,8 @@ impl Deadlines {
 
 #[derive(Default)]
 struct FetchesState {
-    running: HashMap<u64, JoinHandle<()>>,
+    /// `None` from a fetch's registration until its task is spawned.
+    running: HashMap<u64, Option<JoinHandle<()>>>,
     /// Set by `stop_all`; no fetch starts after it.
     closed: bool,
 }
@@ -79,6 +83,8 @@ struct FetchesState {
 pub(crate) struct Fetches {
     next_id: AtomicU64,
     state: Mutex<FetchesState>,
+    /// Signalled when an entry of `running` is filled in or removed.
+    changed: Notify,
 }
 
 impl Fetches {
@@ -99,17 +105,46 @@ impl Fetches {
     /// Refuses new fetches, aborts every running one and waits until each has dropped its
     /// clones.
     pub(crate) async fn stop_all(&self) {
-        let tasks: Vec<_> = {
-            let mut state = self.lock();
-            state.closed = true;
-            state.running.drain().map(|(_, task)| task).collect()
-        };
-        for task in &tasks {
-            task.abort();
+        loop {
+            // Created before the state is read, so a change made after the read still wakes it.
+            let changed = self.changed.notified();
+            let (tasks, unspawned) = {
+                let mut state = self.lock();
+                state.closed = true;
+                let tasks: Vec<_> = state
+                    .running
+                    .extract_if(|_, task| task.is_some())
+                    .filter_map(|(_, task)| task)
+                    .collect();
+                (tasks, !state.running.is_empty())
+            };
+            for task in &tasks {
+                task.abort();
+            }
+            for task in tasks {
+                let _ = task.await;
+            }
+            if !unspawned {
+                return;
+            }
+            // A fetch registered before the close is still being spawned; `track` hands its
+            // task over, aborted, or `Untrack` reports that it never ran.
+            changed.await;
         }
-        for task in tasks {
-            let _ = task.await;
+    }
+
+    /// Hands over the task of the fetch registered as `id`, unless it has already ended.
+    fn track(&self, id: u64, task: JoinHandle<()>) {
+        let mut state = self.lock();
+        let closed = state.closed;
+        if let Some(slot) = state.running.get_mut(&id) {
+            if closed {
+                task.abort();
+            }
+            *slot = Some(task);
         }
+        drop(state);
+        self.changed.notify_waiters();
     }
 }
 
@@ -122,6 +157,7 @@ struct Untrack {
 impl Drop for Untrack {
     fn drop(&mut self) {
         self.fetches.lock().running.remove(&self.id);
+        self.fetches.changed.notify_waiters();
     }
 }
 
@@ -325,12 +361,16 @@ impl BlobNode {
         let store = self.store().clone();
         let fetches = self.fetches().clone();
         let id = fetches.next_id.fetch_add(1, Ordering::Relaxed);
-        // Held across the check, spawn and insert, so a shutdown cannot slip in between the
-        // check and the insert, and a task that ends at once cannot untrack itself before it is
-        // tracked.
-        let mut state = fetches.lock();
-        if state.closed {
-            return Err(shut_down());
+        {
+            // Registered before the spawn, and with the lock released for it: a runtime that is
+            // shutting down drops the task inside `spawn`, and the task's `Untrack` takes the
+            // lock. Registering under the same lock as the check keeps a shutdown from slipping
+            // in between.
+            let mut state = fetches.lock();
+            if state.closed {
+                return Err(shut_down());
+            }
+            state.running.insert(id, None);
         }
         let task = tokio::spawn({
             let untrack = Untrack {
@@ -347,8 +387,7 @@ impl BlobNode {
             }
         });
         let abort = task.abort_handle();
-        state.running.insert(id, task);
-        drop(state);
+        fetches.track(id, task);
         Ok(Arc::new(BlobFetch {
             events,
             task: abort,

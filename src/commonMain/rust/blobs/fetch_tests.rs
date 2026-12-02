@@ -827,3 +827,38 @@ async fn export_refuses_a_relative_target_before_touching_the_disk() {
     assert!(exported.is_err());
     assert!(!created, "a folder was created for a refused export");
 }
+
+#[test]
+fn a_fetch_started_as_the_runtime_shuts_down_returns() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let (receiver, _dir) = runtime.block_on(node());
+    let ticket = BlobTicket::new(
+        receiver.endpoint().addr(),
+        Hash::new(b"x"),
+        BlobFormat::HashSeq,
+    )
+    .to_string();
+    let handle = runtime.handle().clone();
+    // A runtime that is shutting down drops a newly spawned task in place, inside the spawn.
+    runtime.shutdown_background();
+
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+    std::thread::spawn(move || {
+        let _entered = handle.enter();
+        let mut fetch = std::pin::pin!(receiver.fetch(ticket));
+        let polled = std::future::Future::poll(
+            fetch.as_mut(),
+            &mut std::task::Context::from_waker(std::task::Waker::noop()),
+        );
+        done_tx.send(polled.is_ready()).ok();
+    });
+    let waiter = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    let ready = waiter
+        .block_on(async { tokio::time::timeout(Duration::from_secs(5), done_rx).await })
+        .expect("starting a fetch on a runtime that is shutting down hung")
+        .unwrap();
+    assert!(ready, "the fetch did not return in one poll");
+}
