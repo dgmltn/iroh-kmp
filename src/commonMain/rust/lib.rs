@@ -16,6 +16,8 @@
 //! uses a JNI-backed Gobley binding, whose async calls — unlike the published JNA
 //! artifact — complete on Android.
 
+#[cfg(feature = "blobs")]
+mod blobs;
 mod config;
 mod connection;
 mod crypto;
@@ -36,5 +38,8 @@ pub use error::IrohError;
 pub use endpoint_addr::{endpoint_addr_from_ticket, ticket_from_endpoint_addr, EndpointAddr};
 pub use remote_info::{RemoteAddrInfo, RemoteInfo};
 pub use stream::{IrohRecvStream, IrohSendStream, IrohStream};
+
+#[cfg(feature = "blobs")]
+pub use blobs::*;
 
 uniffi::setup_scaffolding!();

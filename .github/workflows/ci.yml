@@ -40,5 +40,12 @@ jobs:
 
       - run: cargo test
 
+      # The blobs feature is off by default. The sendme interop tests need the
+      # `sendme` binary and the network, so CI skips them; run them locally.
+      - run: cargo test --features blobs -- --skip sendme_tests
+
       - if: matrix.os == 'ubuntu-latest'
         run: cargo clippy -- -D warnings
+
+      - if: matrix.os == 'ubuntu-latest'
+        run: cargo clippy --features blobs -- -D warnings

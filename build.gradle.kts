@@ -24,6 +24,12 @@ version = providers.gradleProperty("VERSION_NAME").get()
 // The Cargo.toml at the project root is picked up automatically by the cargo
 // plugin; it cross-compiles the crate for every Kotlin target declared below.
 
+// -Pblobs=true builds the crate with its `blobs` cargo feature (the iroh-blobs
+// surface) and publishes it as a separate artifact, iroh-kmp-blobs, so consumers
+// that don't want the extra native size keep using plain iroh-kmp. Absent, the
+// build is exactly the default one.
+val blobs = providers.gradleProperty("blobs").map { it.toBoolean() }.getOrElse(false)
+
 cargo {
     // Don't publish Gobley's per-host JVM "rust-runtime" classifier jar (e.g.
     // iroh-kmp-jvm-<version>-darwin-aarch64.jar). It contains only
@@ -45,6 +51,12 @@ cargo {
     // the release .so, so only the native variant needs pinning. This lives here
     // (not in a workflow) so every publish — local and CI — uses release.
     nativeVariant = Variant.Release
+
+    // HasFeatures.features on the extension is inherited by every per-target
+    // build, so one line covers JVM, Android and Apple. Gobley passes it to cargo
+    // as --features and tracks it as a task input, so toggling -Pblobs reruns the
+    // cargo and bindings tasks instead of reusing the other variant's output.
+    if (blobs) features.add("blobs")
 
     // For the JVM target, Gobley otherwise tries to cross-build the desktop
     // library for every host OS (linux/windows/macos). We only need — and can
@@ -199,6 +211,21 @@ kotlin {
         commonTest.dependencies {
             implementation(kotlin("test"))
         }
+        if (blobs) {
+            // The blobs tests need the blobs bindings, so they only exist in that
+            // variant. Shared code lives in blobsTest; file access differs per
+            // target, hence the per-platform TestFiles.kt.
+            jvmTest {
+                kotlin.srcDir("src/blobsTest/kotlin")
+                kotlin.srcDir("src/blobsJvmTest/kotlin")
+            }
+            if (GobleyHost.Platform.MacOS.isCurrent) {
+                getByName("macosArm64Test") {
+                    kotlin.srcDir("src/blobsTest/kotlin")
+                    kotlin.srcDir("src/blobsMacosTest/kotlin")
+                }
+            }
+        }
         jvmMain {
             // Carry the host dylib inside the main jvm jar (see embedJvmNativeLib).
             resources.srcDir(jvmNativeResDir)
@@ -266,10 +293,17 @@ mavenPublishing {
         )
     )
 
+    // Group and version stay shared; only the artifact id differs so both variants
+    // can be published side by side.
+    if (blobs) {
+        coordinates(artifactId = "iroh-kmp-blobs")
+    }
+
     pom {
-        name = "iroh-kmp"
+        name = if (blobs) "iroh-kmp-blobs" else "iroh-kmp"
         description = "Kotlin Multiplatform SDK for iroh peer-to-peer QUIC connections, " +
-            "with UniFFI/Gobley bindings over the iroh Rust crate."
+            "with UniFFI/Gobley bindings over the iroh Rust crate" +
+            if (blobs) ", including iroh-blobs for sharing and fetching files." else "."
         url = "https://github.com/Azula-App/iroh-kmp"
         inceptionYear = "2025"
 
