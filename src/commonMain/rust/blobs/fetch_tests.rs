@@ -173,7 +173,7 @@ async fn hostile_names_come_back_verbatim_and_touch_nothing() {
     collection.push("../evil".into(), first.hash());
     collection.push("/abs/evil".into(), second.hash());
     let tag = collection.store(store).await.unwrap();
-    sender.serve_root_for_tests(tag.hash());
+    sender.serve_root_for_tests(tag.hash(), 2);
     let ticket = BlobTicket::new(sender.endpoint().addr(), tag.hash(), BlobFormat::HashSeq);
 
     let names: Vec<_> = receiver
@@ -338,7 +338,7 @@ async fn an_oversized_metadata_blob_is_refused_before_it_is_downloaded() {
     let root = collection.store(store).await.unwrap();
     let ticket = BlobTicket::new(sender.endpoint().addr(), root.hash(), BlobFormat::HashSeq);
     // Serve it as the live share, so only the cap can refuse it.
-    sender.serve_root_for_tests(root.hash());
+    sender.serve_root_for_tests(root.hash(), 1);
     let before = disk_usage(receiver_dir.path());
 
     let listed = tokio::time::timeout(HANG, receiver.list(ticket.to_string()))
@@ -717,46 +717,81 @@ async fn transfer_started_names_the_listing_item() {
     );
 }
 
-/// Reads share events until `count` requests have completed, and returns their `bytes_sent`.
-async fn completions(share: &BlobShare, count: usize) -> Vec<u64> {
-    let mut sent = Vec::new();
+/// Reads share events until `count` requests have completed, and returns each one's
+/// `(bytes_sent, is_download)`.
+pub(super) async fn completions(share: &BlobShare, count: usize) -> Vec<(u64, bool)> {
+    let mut done = Vec::new();
     tokio::time::timeout(HANG, async {
-        while sent.len() < count {
-            if let ShareEvent::TransferCompleted { bytes_sent, .. } =
-                share.next().await.unwrap().expect("events ended")
+        while done.len() < count {
+            if let ShareEvent::TransferCompleted {
+                bytes_sent,
+                is_download,
+                ..
+            } = share.next().await.unwrap().expect("events ended")
             {
-                sent.push(bytes_sent);
+                done.push((bytes_sent, is_download));
             }
         }
     })
     .await
     .expect("the requests did not complete");
-    sent
+    done
 }
 
-#[tokio::test]
-async fn transfer_completed_reports_the_bytes_sent() {
+/// Serves `files`, then has one receiver list it and another fetch it, and returns the
+/// completions each of them caused.
+async fn list_then_fetch_completions(
+    files: &[(&str, &[u8])],
+) -> (Vec<(u64, bool)>, Vec<(u64, bool)>) {
     let (sender, _sender_dir) = node().await;
-    let files = tree(&[("note.bin", &noise(10_000))]);
-    let share = sender
-        .serve(vec![path_in(&files, "note.bin")])
-        .await
-        .unwrap();
+    let files = tree(files);
+    let share = sender.serve(vec![path_in(&files, "share")]).await.unwrap();
 
-    // Listing asks for the sizes and then the names: two requests, neither carrying the file.
+    // Listing asks for the sizes and then the names.
     let (lister, _lister_dir) = node().await;
     lister.list(share.ticket()).await.unwrap();
     let listed = completions(&share, 2).await;
-    assert!(listed.iter().all(|&sent| sent < 10_000), "{listed:?}");
 
-    // Fetching asks for the sizes and then everything missing, which includes the file.
+    // Fetching asks for the sizes and then everything missing.
     let (fetcher, _fetcher_dir) = node().await;
     let events = drain(&fetcher.fetch(share.ticket()).await.unwrap())
         .await
         .unwrap();
     assert!(matches!(events.last(), Some(FetchEvent::Done { .. })));
     let fetched = completions(&share, 2).await;
-    assert!(fetched.iter().any(|&sent| sent >= 10_000), "{fetched:?}");
+    (listed, fetched)
+}
+
+fn downloads(completions: &[(u64, bool)]) -> usize {
+    completions.iter().filter(|(_, download)| *download).count()
+}
+
+#[tokio::test]
+async fn transfer_completed_reports_the_bytes_sent() {
+    let (listed, fetched) =
+        list_then_fetch_completions(&[("share/note.bin", &noise(10_000))]).await;
+    assert!(
+        listed.iter().all(|&(sent, _)| sent > 0 && sent < 10_000),
+        "{listed:?}"
+    );
+    assert_eq!(downloads(&listed), 0, "{listed:?}");
+    assert!(
+        fetched
+            .iter()
+            .any(|&(sent, download)| download && sent >= 10_000),
+        "{fetched:?}"
+    );
+    assert_eq!(downloads(&fetched), 1, "{fetched:?}");
+}
+
+#[tokio::test]
+async fn a_listing_of_small_files_is_not_a_download() {
+    // A size probe asks for each file's last 1 KiB chunk, which is the whole of these files.
+    let (listed, fetched) =
+        list_then_fetch_completions(&[("share/small.bin", &noise(500)), ("share/empty.bin", &[])])
+            .await;
+    assert_eq!(downloads(&listed), 0, "{listed:?}");
+    assert_eq!(downloads(&fetched), 1, "{fetched:?}");
 }
 
 #[tokio::test]

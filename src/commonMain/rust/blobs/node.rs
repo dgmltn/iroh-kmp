@@ -12,6 +12,7 @@ use iroh_blobs::{
         Store, TempTag,
     },
     format::collection::Collection,
+    protocol::{ChunkRanges, ChunkRangesExt, ChunkRangesSeq},
     provider::events::{
         AbortReason, ConnectMode, EventMask, EventSender, ObserveMode, ProviderMessage,
         RequestMode, RequestUpdate,
@@ -118,6 +119,9 @@ struct Running {
     router: Router,
     events_task: JoinHandle<()>,
     claim: StoreClaim,
+    /// Dropped once the store is closed and its folder freed, which ends the wait of every
+    /// receiver of [`NodeInner::stopped`].
+    stopped: watch::Sender<()>,
 }
 
 impl Running {
@@ -131,6 +135,7 @@ impl Running {
         let _ = self.events_task.await;
         // Only now is the store closed, so only now may another node open it.
         drop(self.claim);
+        drop(self.stopped);
         result
     }
 }
@@ -145,6 +150,8 @@ pub(super) struct NodeInner {
     live: Arc<LiveSlot>,
     fetches: Arc<Fetches>,
     running: AsyncMutex<Option<Running>>,
+    /// Closed when the teardown has finished, for a `shutdown` that finds it already begun.
+    stopped: watch::Receiver<()>,
     /// The runtime the node was opened on, where `Drop` hands its asynchronous teardown.
     runtime: tokio::runtime::Handle,
 }
@@ -152,6 +159,11 @@ pub(super) struct NodeInner {
 impl NodeInner {
     async fn shutdown(&self) -> Result<(), IrohError> {
         let Some(running) = self.running.lock().await.take() else {
+            // An earlier `shutdown`, perhaps one whose caller stopped waiting, began the
+            // teardown. Waiting for it keeps the promise that a returned `shutdown` means the
+            // store is closed.
+            let mut stopped = self.stopped.clone();
+            while stopped.changed().await.is_ok() {}
             return Ok(());
         };
         // A task, not inline: a caller that stops waiting would otherwise cut the teardown
@@ -204,6 +216,58 @@ impl BlobNode {
         store_dir: String,
         options: Option<EndpointOptions>,
     ) -> Result<Arc<Self>, IrohError> {
+        Self::open_with(store_dir, options, STORE_OPEN_TIMEOUT).await
+    }
+
+    /// This node's endpoint id, in the same hex form as `IrohEndpoint::id`.
+    pub fn id(&self) -> String {
+        self.inner.endpoint.id().to_string()
+    }
+
+    /// Imports the files and folders at `paths` and serves them as one collection. Symlinks
+    /// inside folders are skipped.
+    ///
+    /// One share at a time per node: a second call while one is live is an error. The node
+    /// serves only its live share; it never serves anything it fetched.
+    #[uniffi::method(async_runtime = "tokio")]
+    pub async fn serve(&self, paths: Vec<String>) -> Result<Arc<BlobShare>, IrohError> {
+        self.ensure_running()?;
+        let inner = &self.inner;
+        if !inner.live.reserve() {
+            return Err(IrohError::msg(
+                "a share is already being served; stop it first",
+            ));
+        }
+        let reservation = Reservation(&inner.live);
+        inner.events.clear();
+        let (ticket, listing, tag) = inner.import(paths).await?;
+        inner.live.publish(tag.hash(), listing.items.len() as u64);
+        std::mem::forget(reservation);
+        Ok(Arc::new(BlobShare::new(
+            ticket,
+            listing,
+            tag,
+            inner.clone(),
+            inner.events.clone(),
+            inner.live.clone(),
+        )))
+    }
+
+    /// Stops the router and the store. Does not delete `store_dir`. A live share stops with it,
+    /// and every later call on the node fails.
+    #[uniffi::method(async_runtime = "tokio")]
+    pub async fn shutdown(&self) -> Result<(), IrohError> {
+        self.inner.shutdown().await
+    }
+}
+
+impl BlobNode {
+    /// [`BlobNode::open`], giving up on opening the store after `store_open_timeout`.
+    pub(super) async fn open_with(
+        store_dir: String,
+        options: Option<EndpointOptions>,
+        store_open_timeout: Duration,
+    ) -> Result<Arc<Self>, IrohError> {
         let mut options = options.unwrap_or_else(|| EndpointOptions {
             alpns: vec![],
             secret_key: None,
@@ -218,7 +282,7 @@ impl BlobNode {
         let warm_up = options.warm_up_online;
 
         // The store first, so a store that cannot be opened leaves no endpoint behind.
-        let opened = open_store(&store_dir).await?;
+        let opened = open_store(&store_dir, store_open_timeout).await?;
         let bound = match builder_from_options(options) {
             Ok(builder) => builder.alpns(vec![iroh_blobs::ALPN.to_vec()]).bind().await,
             Err(e) => {
@@ -241,6 +305,7 @@ impl BlobNode {
             });
         }
 
+        let (stopped_tx, stopped) = watch::channel(());
         let (provider_tx, provider_rx) = mpsc::channel(32);
         let events = Arc::new(EventQueue::new());
         let live = Arc::new(LiveSlot::new());
@@ -277,51 +342,12 @@ impl BlobNode {
                     router,
                     events_task,
                     claim,
+                    stopped: stopped_tx,
                 })),
+                stopped,
                 runtime: tokio::runtime::Handle::current(),
             }),
         }))
-    }
-
-    /// This node's endpoint id, in the same hex form as `IrohEndpoint::id`.
-    pub fn id(&self) -> String {
-        self.inner.endpoint.id().to_string()
-    }
-
-    /// Imports the files and folders at `paths` and serves them as one collection. Symlinks
-    /// inside folders are skipped.
-    ///
-    /// One share at a time per node: a second call while one is live is an error. The node
-    /// serves only its live share; it never serves anything it fetched.
-    #[uniffi::method(async_runtime = "tokio")]
-    pub async fn serve(&self, paths: Vec<String>) -> Result<Arc<BlobShare>, IrohError> {
-        self.ensure_running()?;
-        let inner = &self.inner;
-        if !inner.live.reserve() {
-            return Err(IrohError::msg(
-                "a share is already being served; stop it first",
-            ));
-        }
-        let reservation = Reservation(&inner.live);
-        inner.events.clear();
-        let (ticket, listing, tag) = inner.import(paths).await?;
-        inner.live.publish(tag.hash());
-        std::mem::forget(reservation);
-        Ok(Arc::new(BlobShare::new(
-            ticket,
-            listing,
-            tag,
-            inner.clone(),
-            inner.events.clone(),
-            inner.live.clone(),
-        )))
-    }
-
-    /// Stops the router and the store. Does not delete `store_dir`. A live share stops with it,
-    /// and every later call on the node fails.
-    #[uniffi::method(async_runtime = "tokio")]
-    pub async fn shutdown(&self) -> Result<(), IrohError> {
-        self.inner.shutdown().await
     }
 }
 
@@ -373,7 +399,7 @@ impl Drop for OpenedStore {
 }
 
 /// Opens the store in `store_dir`, creating the folder, and claims it for this node.
-async fn open_store(store_dir: &str) -> Result<OpenedStore, IrohError> {
+async fn open_store(store_dir: &str, timeout: Duration) -> Result<OpenedStore, IrohError> {
     tokio::fs::create_dir_all(store_dir)
         .await
         .map_err(|e| IrohError::msg(format!("cannot create {store_dir}: {e}")))?;
@@ -381,7 +407,7 @@ async fn open_store(store_dir: &str) -> Result<OpenedStore, IrohError> {
         .await
         .map_err(|e| IrohError::msg(format!("{store_dir}: {e}")))?;
     // One deadline for both steps, so each failure can say which step it was stuck in.
-    let deadline = tokio::time::Instant::now() + STORE_OPEN_TIMEOUT;
+    let deadline = tokio::time::Instant::now() + timeout;
     let claim = tokio::time::timeout_at(deadline, StoreClaim::acquire(dir.clone()))
         .await
         .map_err(|_| {
@@ -389,7 +415,7 @@ async fn open_store(store_dir: &str) -> Result<OpenedStore, IrohError> {
                 "the store in {} is still closing in another BlobNode in this process, which did \
                  not finish within {} seconds",
                 dir.display(),
-                STORE_OPEN_TIMEOUT.as_secs()
+                timeout.as_secs()
             ))
         })??;
     let store = tokio::time::timeout_at(deadline, FsStore::load(&dir))
@@ -399,7 +425,7 @@ async fn open_store(store_dir: &str) -> Result<OpenedStore, IrohError> {
                 "the store in {} did not open within {} seconds; it may be read-only or in use \
                  by another process",
                 dir.display(),
-                STORE_OPEN_TIMEOUT.as_secs()
+                timeout.as_secs()
             ))
         })?
         .map_err(|e| {
@@ -440,9 +466,9 @@ impl BlobNode {
 #[cfg(test)]
 impl BlobNode {
     /// Serves `root` as though a share for it were live, for collections built by hand.
-    pub(super) fn serve_root_for_tests(&self, root: iroh_blobs::Hash) {
+    pub(super) fn serve_root_for_tests(&self, root: iroh_blobs::Hash, files: u64) {
         assert!(self.inner.live.reserve(), "a share is already live");
-        self.inner.live.publish(root);
+        self.inner.live.publish(root, files);
     }
 }
 
@@ -589,6 +615,34 @@ fn collection_name(relative: &Path, file: &Path) -> Result<String, IrohError> {
     Ok(parts.join("/"))
 }
 
+/// Whether a get request for a collection of `files` files asks for file data beyond a size
+/// probe. In a collection's request the ranges at offset 0 are for the hash sequence, at 1 for
+/// the file names, and from 2 on for the files in order. A size probe asks for exactly the last
+/// chunk of each file, as `get_hash_seq_and_sizes` does.
+///
+/// The ranges can name any offset, so the walk stops at the collection's last file, or sooner,
+/// at the last offset the request spells out, after which its last ranges repeat.
+fn asks_for_file_data(ranges: &ChunkRangesSeq, files: u64) -> bool {
+    let probe = ChunkRanges::last_chunk();
+    let wants_data = |asked: &ChunkRanges| !asked.is_empty() && *asked != probe;
+    let end = files.saturating_add(2);
+    let mut offsets = ranges.iter_infinite();
+    for offset in 0..end {
+        let Some(asked) = offsets.next() else {
+            return false;
+        };
+        if offset >= 2 && wants_data(asked) {
+            return true;
+        }
+        if offsets.is_at_end() {
+            // `asked` now applies to every later offset, so to any file not yet looked at.
+            let next_file = offset.max(1) + 1;
+            return next_file < end && wants_data(asked);
+        }
+    }
+    false
+}
+
 /// Turns the provider's message stream, plus each request's own update stream, into one
 /// ordered-per-source queue of [`ShareEvent`]s, and decides which requests are answered: only
 /// gets for the live share's root. Pushing never blocks, so the provider is never held up by a
@@ -618,10 +672,11 @@ async fn flatten_events(
                         });
                     }
                     ProviderMessage::GetRequestReceived(msg) => {
-                        if !live.serves(&msg.inner.request.hash) {
+                        let Some(files) = live.files_served(&msg.inner.request.hash) else {
                             msg.tx.send(Err(AbortReason::Permission)).await.ok();
                             continue;
-                        }
+                        };
+                        let is_download = asks_for_file_data(&msg.inner.request.ranges, files);
                         msg.tx.send(Ok(())).await.ok();
                         let (connection_id, request_id) =
                             (msg.inner.connection_id, msg.inner.request_id);
@@ -647,6 +702,7 @@ async fn flatten_events(
                                         connection_id,
                                         request_id,
                                         bytes_sent: m.stats.payload_bytes_sent,
+                                        is_download,
                                     },
                                     RequestUpdate::Aborted(_) => ShareEvent::TransferAborted {
                                         connection_id,
@@ -671,7 +727,71 @@ async fn flatten_events(
 
 #[cfg(test)]
 mod tests {
+    use iroh_blobs::protocol::GetRequest;
+
     use super::*;
+
+    fn ranges(request: GetRequest) -> ChunkRangesSeq {
+        request.ranges
+    }
+
+    #[test]
+    fn only_requests_for_file_data_beyond_the_size_probe_are_downloads() {
+        let hash = iroh_blobs::Hash::new(b"x");
+        let all = ChunkRanges::all;
+        let probe = ChunkRangesSeq::from_ranges_infinite([all(), ChunkRanges::last_chunk()]);
+        let names = ranges(
+            GetRequest::builder()
+                .root(all())
+                .child(0, all())
+                .build(hash),
+        );
+        let everything = ranges(GetRequest::all(hash));
+        let second_file = ranges(GetRequest::builder().child(2, all()).build(hash));
+        let partial = ranges(
+            GetRequest::builder()
+                .child(1, ChunkRanges::chunks(3..))
+                .build(hash),
+        );
+        assert!(!asks_for_file_data(&probe, 3));
+        assert!(!asks_for_file_data(&names, 3));
+        assert!(asks_for_file_data(&everything, 3));
+        assert!(asks_for_file_data(&second_file, 3));
+        assert!(asks_for_file_data(&partial, 3));
+        // Nothing past the collection's last file counts, however far the request reaches.
+        assert!(asks_for_file_data(&second_file, 2));
+        assert!(!asks_for_file_data(&second_file, 1));
+        let far = ranges(GetRequest::builder().child(1 << 16, all()).build(hash));
+        assert!(!asks_for_file_data(&far, 3));
+        assert!(!asks_for_file_data(&everything, 0));
+    }
+
+    #[tokio::test]
+    async fn a_shutdown_after_a_cancelled_one_waits_for_the_store_to_close() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("store");
+        let node = BlobNode::open(
+            store.to_str().unwrap().to_string(),
+            super::super::tests::local(),
+        )
+        .await
+        .unwrap();
+        let mut first = Box::pin(node.shutdown());
+        let polled = std::future::poll_fn(|cx| {
+            std::task::Poll::Ready(std::future::Future::poll(first.as_mut(), cx))
+        });
+        assert!(polled.await.is_pending(), "shutdown finished in one poll");
+        drop(first);
+        tokio::time::timeout(Duration::from_secs(10), node.shutdown())
+            .await
+            .expect("the second shutdown hung")
+            .unwrap();
+        let dir = store.canonicalize().unwrap();
+        assert!(
+            !open_stores().contains_key(&dir),
+            "shutdown returned while the store was still held"
+        );
+    }
 
     #[tokio::test]
     async fn an_open_that_outwaits_a_closing_holder_says_so() {
@@ -683,10 +803,11 @@ mod tests {
             .unwrap();
         held.closing();
         let opened = tokio::time::timeout(
-            STORE_OPEN_TIMEOUT + Duration::from_secs(5),
-            BlobNode::open(
+            Duration::from_secs(10),
+            BlobNode::open_with(
                 store.to_str().unwrap().to_string(),
                 super::super::tests::local(),
+                Duration::from_secs(1),
             ),
         )
         .await
