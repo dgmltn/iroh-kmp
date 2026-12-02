@@ -3,5 +3,24 @@
 # links iOS at min 10.0, producing an "undefined symbol" link error. Pinning the
 # deployment target keeps the C compile and the Rust link in agreement.
 # (Harmless on Android/JVM targets, which ignore it.)
+#
+# The same C deps otherwise take the build machine's macOS version as their
+# minimum, so a library built on a newer macOS warns at link time ("object file
+# was built for newer macOS version") in any app targeting an older one, and is
+# not guaranteed to run there. 11.0 is the first macOS on Apple Silicon and what
+# Rust and Kotlin/Native already assume for aarch64-apple-darwin.
 [env]
 IPHONEOS_DEPLOYMENT_TARGET = "13.0"
+MACOSX_DEPLOYMENT_TARGET = "11.0"
+
+# Rust strips a release library with its bundled objcopy, which can leave the
+# Mach-O string table off an 8-byte boundary; whether it does depends on the
+# symbol count, so it comes and goes between builds. The loader in macOS 27
+# refuses such a file ("mis-aligned LINKEDIT string pool"), and the JVM artifact
+# loads this dylib directly. Skipping the strip costs about 1 MB and always
+# loads. iOS is unaffected: it links the static library.
+[target.aarch64-apple-darwin]
+rustflags = ["-C", "strip=none"]
+
+[target.x86_64-apple-darwin]
+rustflags = ["-C", "strip=none"]
