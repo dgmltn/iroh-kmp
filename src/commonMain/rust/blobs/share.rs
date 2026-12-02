@@ -30,8 +30,15 @@ pub enum ShareEvent {
         request_id: u64,
         end_offset: u64,
     },
-    /// A request finished successfully.
-    TransferCompleted { connection_id: u64, request_id: u64 },
+    /// A request finished successfully. `bytes_sent` counts the blob data the provider sent for
+    /// it, including the collection's two small blobs of its own, but not the hashes that let
+    /// the receiver verify that data. A request that only asks for sizes sends a little of each
+    /// file, so only a download's request comes near the share's total size.
+    TransferCompleted {
+        connection_id: u64,
+        request_id: u64,
+        bytes_sent: u64,
+    },
     /// A request ended early, for example because the peer disconnected.
     TransferAborted { connection_id: u64, request_id: u64 },
     /// A peer's connection closed. Each request reports on its own, so this can arrive before
@@ -240,6 +247,7 @@ mod tests {
                 queue.push_event(ShareEvent::TransferCompleted {
                     connection_id: 1,
                     request_id: i,
+                    bytes_sent: 1,
                 });
             }
         })

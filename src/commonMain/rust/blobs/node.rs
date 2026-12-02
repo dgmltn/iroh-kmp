@@ -580,9 +580,10 @@ async fn flatten_events(
                                         request_id,
                                         end_offset: m.end_offset,
                                     },
-                                    RequestUpdate::Completed(_) => ShareEvent::TransferCompleted {
+                                    RequestUpdate::Completed(m) => ShareEvent::TransferCompleted {
                                         connection_id,
                                         request_id,
+                                        bytes_sent: m.stats.payload_bytes_sent,
                                     },
                                     RequestUpdate::Aborted(_) => ShareEvent::TransferAborted {
                                         connection_id,
