@@ -89,6 +89,86 @@ same way you loop `acceptNext()`.
 
 > Metrics are not yet exposed (see the `// TODO` in `endpoint.rs`).
 
+## Blobs (optional)
+
+`iroh-kmp-blobs` is the same library built with the Rust cargo feature `blobs`. It adds
+[iroh-blobs](https://github.com/n0-computer/iroh-blobs) 0.103.1, so an app can send and receive
+files and folders with the stock `sendme` tool. The `iroh-kmp` artifact is built without the
+feature and does not change.
+
+```kotlin
+implementation("app.azula.iroh:iroh-kmp-blobs:0.2.4")   // instead of iroh-kmp, never both
+```
+
+An app can hold only one native library, so use one artifact or the other. `iroh-kmp-blobs`
+contains everything `iroh-kmp` does. It is larger: about 3.8 MB on macOS arm64 and 4.3 MB on
+Android arm64-v8a, uncompressed. It is not yet published to Maven Central. See
+[Build & publish locally](#build--publish-locally) to install it from Maven Local.
+
+The node, share and fetch methods are suspend functions: call them from a coroutine.
+
+Receive by ticket:
+
+```kotlin
+val node = BlobNode.open(storeDir, null)          // null: n0 defaults, fresh key
+println("from ${parseBlobTicket(ticket).endpointId}")  // local, no network
+val listing = node.list(ticket)                   // names and sizes, no file data
+val fetch = node.fetch(ticket)                    // returns at once
+while (true) {
+    when (val e = fetch.next() ?: break) {        // failures are thrown from here
+        is FetchEvent.Started -> println("total ${e.totalSize}, local ${e.alreadyLocal}")
+        is FetchEvent.Progress -> println("${e.bytes} bytes")
+        is FetchEvent.Done -> println("downloaded ${e.bytesRead}")
+    }
+}
+for (item in listing.items) node.export(item.hash, pickPath(destDir, item.name))
+```
+
+`pickPath` is yours. Serve files and folders:
+
+```kotlin
+val node = BlobNode.open(storeDir, null)
+val share = node.serve(listOf("/path/to/file.zip", "/path/to/folder"))
+println(share.ticket())                           // give this to the receiver
+while (true) {
+    when (val e = share.next() ?: break) {        // null once stopped or shut down
+        is ShareEvent.TransferStarted -> println("sending item ${e.item}, ${e.size} bytes")
+        is ShareEvent.TransferCompleted -> println("request ${e.requestId} done")
+        else -> {}
+    }
+}
+share.stop()
+node.shutdown()
+```
+
+Things to know:
+
+- **You own the destination paths.** `list` returns names exactly as the sender wrote them. A
+  name can contain `/` and can be hostile, such as `../x` or an absolute path. Validate every
+  name and choose every export path yourself. `export` takes an absolute path and never
+  overwrites an existing file.
+- `fetch` returns a handle at once. Every failure, including a bad network or a missing peer,
+  arrives from `next()`. `next()` returns `null` when the fetch is over; only `Done` means the
+  collection is complete. Unread `Progress` values are merged, so a slow reader never slows the
+  download.
+- Time limits: 30 s to reach the sender, 30 s more for it to describe the collection, and a
+  fetch fails once the sender sends nothing for 60 s. A collection whose file names take more
+  than 16 MiB is refused.
+- `Started.alreadyLocal` can be above 0 right after a `list`, because listing stores the
+  collection's small metadata.
+- A node serves only its live share, one at a time, and never what it fetched. After
+  `share.stop()` the ticket no longer works; transfers already under way finish. Keep
+  references to the node and the share while serving: dropping the share stops it. A share
+  keeps its node running, but call `node.shutdown()` when you are done with the node.
+- Share events: `TransferStarted.item` is the file's index in `share.listing().items`, or
+  `null` for the collection's own bookkeeping blobs. Lifecycle events (connected, started,
+  completed, aborted, closed) are always delivered; `TransferProgress` events may be dropped
+  when you read slowly. `ConnectionClosed` can arrive before that connection's last
+  `TransferCompleted` or `TransferAborted`.
+- A store folder can be open in one node at a time.
+- Files are referenced in place where the store allows it, not copied.
+- Tested against `sendme` 0.37.1, in both directions.
+
 ## Build & publish locally
 
 Requires the Android NDK (r28+), Rust with the Android/iOS/macOS targets, and JDK 17
@@ -98,6 +178,10 @@ Requires the Android NDK (r28+), Rust with the Android/iOS/macOS targets, and JD
 export JAVA_HOME=/Library/Java/JavaVirtualMachines/zulu-17.54.21/Contents/Home
 ./gradlew publishToMavenLocal    # → ~/.m2/repository/app/azula/iroh/iroh-kmp/<version>/
 ```
+
+To build the blobs variant instead, run `./gradlew publishToMavenLocal -Pblobs=true`. It publishes
+under `~/.m2/repository/app/azula/iroh/iroh-kmp-blobs/<version>/`. The Rust toolchain must match
+`mise.toml`. Without `-Pblobs=true` the build is the normal one.
 
 `publishToMavenLocal` works without GPG (signing is applied only when a signing key
 is present). Fast Rust feedback loop: `cargo build` / `cargo test` / `cargo clippy`.
