@@ -133,7 +133,7 @@ println(share.ticket())                           // give this to the receiver
 while (true) {
     when (val e = share.next() ?: break) {        // null once stopped or shut down
         is ShareEvent.TransferStarted -> println("sending item ${e.item}, ${e.size} bytes")
-        is ShareEvent.TransferCompleted -> println("request ${e.requestId} done")
+        is ShareEvent.TransferCompleted -> println("request ${e.requestId} sent ${e.bytesSent}")
         else -> {}
     }
 }
@@ -161,7 +161,9 @@ Things to know:
   references to the node and the share while serving: dropping the share stops it. A share
   keeps its node running, but call `node.shutdown()` when you are done with the node.
 - Share events: `TransferStarted.item` is the file's index in `share.listing().items`, or
-  `null` for the collection's own bookkeeping blobs. Lifecycle events (connected, started,
+  `null` for the collection's own bookkeeping blobs. `TransferCompleted.bytesSent` is the blob
+  data sent for that request, without the verification hashes. A receiver makes several
+  requests per transfer, and only the download's comes near the share's size. Lifecycle events (connected, started,
   completed, aborted, closed) are always delivered; `TransferProgress` events may be dropped
   when you read slowly. `ConnectionClosed` can arrive before that connection's last
   `TransferCompleted` or `TransferAborted`.

@@ -717,6 +717,48 @@ async fn transfer_started_names_the_listing_item() {
     );
 }
 
+/// Reads share events until `count` requests have completed, and returns their `bytes_sent`.
+async fn completions(share: &BlobShare, count: usize) -> Vec<u64> {
+    let mut sent = Vec::new();
+    tokio::time::timeout(HANG, async {
+        while sent.len() < count {
+            if let ShareEvent::TransferCompleted { bytes_sent, .. } =
+                share.next().await.unwrap().expect("events ended")
+            {
+                sent.push(bytes_sent);
+            }
+        }
+    })
+    .await
+    .expect("the requests did not complete");
+    sent
+}
+
+#[tokio::test]
+async fn transfer_completed_reports_the_bytes_sent() {
+    let (sender, _sender_dir) = node().await;
+    let files = tree(&[("note.bin", &noise(10_000))]);
+    let share = sender
+        .serve(vec![path_in(&files, "note.bin")])
+        .await
+        .unwrap();
+
+    // Listing asks for the sizes and then the names: two requests, neither carrying the file.
+    let (lister, _lister_dir) = node().await;
+    lister.list(share.ticket()).await.unwrap();
+    let listed = completions(&share, 2).await;
+    assert!(listed.iter().all(|&sent| sent < 10_000), "{listed:?}");
+
+    // Fetching asks for the sizes and then everything missing, which includes the file.
+    let (fetcher, _fetcher_dir) = node().await;
+    let events = drain(&fetcher.fetch(share.ticket()).await.unwrap())
+        .await
+        .unwrap();
+    assert!(matches!(events.last(), Some(FetchEvent::Done { .. })));
+    let fetched = completions(&share, 2).await;
+    assert!(fetched.iter().any(|&sent| sent >= 10_000), "{fetched:?}");
+}
+
 #[tokio::test]
 async fn an_unread_fetch_never_holds_up_the_download() {
     let (sender, _sender_dir) = node().await;
