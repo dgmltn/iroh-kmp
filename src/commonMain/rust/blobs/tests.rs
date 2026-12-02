@@ -173,11 +173,52 @@ async fn a_store_open_in_another_node_is_refused_until_that_node_shuts_down() {
     third.unwrap().shutdown().await.unwrap();
 }
 
+#[tokio::test]
+async fn a_cancelled_shutdown_still_closes_the_store_before_freeing_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = dir.path().join("store").to_str().unwrap().to_string();
+    let node = BlobNode::open(store.clone(), local()).await.unwrap();
+    let mut shutdown = Box::pin(node.shutdown());
+    let first_poll = std::future::poll_fn(|cx| {
+        std::task::Poll::Ready(std::future::Future::poll(shutdown.as_mut(), cx))
+    });
+    assert!(
+        first_poll.await.is_pending(),
+        "shutdown finished in one poll, so it could not be cancelled"
+    );
+    drop(shutdown);
+    let reopened = tokio::time::timeout(Duration::from_secs(2), BlobNode::open(store, local()))
+        .await
+        .expect("reopening after a cancelled shutdown hung");
+    reopened.unwrap().shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_failed_open_closes_the_store_before_freeing_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = dir.path().join("store").to_str().unwrap().to_string();
+    let mut bad = local().unwrap();
+    bad.bind_addr = Some("not an address".into());
+    assert!(BlobNode::open(store.clone(), Some(bad)).await.is_err());
+    let reopened = tokio::time::timeout(Duration::from_secs(2), BlobNode::open(store, local()))
+        .await
+        .expect("reopening after a failed open hung");
+    reopened.unwrap().shutdown().await.unwrap();
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn a_store_that_cannot_be_opened_fails_instead_of_hanging() {
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
     let dir = tempfile::tempdir().unwrap();
+    // Root writes through any permission, so the folder would not be read-only for it. A new
+    // file is owned by the effective uid, which says whose permissions apply.
+    let probe = dir.path().join("probe");
+    std::fs::write(&probe, b"").unwrap();
+    if std::fs::metadata(&probe).unwrap().uid() == 0 {
+        eprintln!("SKIPPED: running as root, which can write to a read-only folder");
+        return;
+    }
     let read_only = dir.path().join("read-only");
     std::fs::create_dir(&read_only).unwrap();
     std::fs::set_permissions(&read_only, std::fs::Permissions::from_mode(0o555)).unwrap();
