@@ -12,7 +12,10 @@ use tokio::{
     process::{Child, Command},
 };
 
-use super::{fetch_tests::drain, *};
+use super::{
+    fetch_tests::{completions, drain},
+    *,
+};
 use crate::blobs::tests::{path_in, tree};
 
 const SENDME_STARTUP: Duration = Duration::from_secs(60);
@@ -201,6 +204,13 @@ async fn sendme_receive_gets_a_served_file() {
     let cwd = tempfile::tempdir().unwrap();
     receive(&sendme, cwd.path(), &share.ticket()).await;
     assert!(std::fs::read(cwd.path().join("hello.bin")).unwrap() == source);
+    // sendme asks for the sizes, then for everything.
+    let completed = completions(&share, 2).await;
+    assert_eq!(
+        completed.iter().filter(|(_, download)| *download).count(),
+        1,
+        "{completed:?}"
+    );
     node.shutdown().await.unwrap();
 }
 

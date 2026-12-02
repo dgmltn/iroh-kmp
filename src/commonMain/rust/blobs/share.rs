@@ -30,14 +30,22 @@ pub enum ShareEvent {
         request_id: u64,
         end_offset: u64,
     },
-    /// A request finished successfully. `bytes_sent` counts the blob data the provider sent for
-    /// it, including the collection's two small blobs of its own, but not the hashes that let
-    /// the receiver verify that data. A request that only asks for sizes sends a little of each
-    /// file, so only a download's request comes near the share's total size.
+    /// A request finished successfully.
+    ///
+    /// `bytes_sent` counts the blob data the provider sent for it, including the collection's
+    /// two small blobs of its own, but not the hashes that let the receiver verify that data.
+    /// It cannot tell a listing from a delivery: to learn a file's size a receiver asks for its
+    /// last 1 KiB, which for a file of 1 KiB or less is the whole file.
+    ///
+    /// `is_download` is true when the request asked for file data beyond that size probe, so
+    /// use it, not a byte count, to recognise a delivery. A request for only the names, or for
+    /// exactly the last chunk of each file it names, is not a download. A resumed download that
+    /// needs only the last chunk of each file looks the same as a size probe and reports false.
     TransferCompleted {
         connection_id: u64,
         request_id: u64,
         bytes_sent: u64,
+        is_download: bool,
     },
     /// A request ended early, for example because the peer disconnected.
     TransferAborted { connection_id: u64, request_id: u64 },
@@ -71,7 +79,11 @@ enum Slot {
     Free,
     /// `serve` is importing files; nothing is served yet.
     Importing,
-    Serving(Hash),
+    /// Serving the collection `root`, which holds `files` files.
+    Serving {
+        root: Hash,
+        files: u64,
+    },
 }
 
 /// What a node may serve: the root of its live share, or nothing. The provider serves any
@@ -99,18 +111,22 @@ impl LiveSlot {
         true
     }
 
-    /// Starts serving the collection `root` in the slot `reserve` claimed.
-    pub(super) fn publish(&self, root: Hash) {
-        *self.lock() = Slot::Serving(root);
+    /// Starts serving the collection `root` of `files` files in the slot `reserve` claimed.
+    pub(super) fn publish(&self, root: Hash, files: u64) {
+        *self.lock() = Slot::Serving { root, files };
     }
 
     pub(super) fn release(&self) {
         *self.lock() = Slot::Free;
     }
 
-    /// Whether a request for `hash` may be answered.
-    pub(super) fn serves(&self, hash: &Hash) -> bool {
-        matches!(*self.lock(), Slot::Serving(root) if root == *hash)
+    /// The number of files in the collection if a request for `hash` may be answered, or
+    /// `None` if it must be refused.
+    pub(super) fn files_served(&self, hash: &Hash) -> Option<u64> {
+        match *self.lock() {
+            Slot::Serving { root, files } if root == *hash => Some(files),
+            _ => None,
+        }
     }
 }
 
@@ -248,6 +264,7 @@ mod tests {
                     connection_id: 1,
                     request_id: i,
                     bytes_sent: 1,
+                    is_download: true,
                 });
             }
         })
