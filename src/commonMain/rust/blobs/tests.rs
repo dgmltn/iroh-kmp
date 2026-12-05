@@ -248,6 +248,20 @@ async fn serve_one_file_is_a_one_item_collection() {
 }
 
 #[tokio::test]
+async fn import_progress_ends_at_the_total_of_what_was_served() {
+    let (node, _store) = node().await;
+    let before = node.import_progress();
+    assert_eq!((before.bytes, before.total), (0, 0));
+    let big: Vec<u8> = (0..300_000u32).map(|i| (i % 251) as u8).collect();
+    let files = tree(&[("pics/a.bin", &big), ("pics/b.bin", &[1, 2, 3])]);
+    let share = node.serve(vec![path_in(&files, "pics")]).await.unwrap();
+    let after = node.import_progress();
+    assert_eq!(after.total, share.listing().total_size);
+    assert_eq!(after.bytes, after.total);
+    node.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn serve_folder_names_are_relative_and_sorted() {
     let (node, _store) = node().await;
     let files = tree(&[

@@ -143,6 +143,10 @@ node.shutdown()
 
 Things to know:
 
+- **Import progress.** `serve` reads every file to hash it before it returns, which takes a
+  while for large files. `node.importProgress()` gives `bytes` hashed of `total` so far; call it
+  from another coroutine while `serve` runs. The store reports when it chooses, so `bytes` can
+  move in large steps.
 - **You own the destination paths.** `list` returns names exactly as the sender wrote them. A
   name can contain `/` and can be hostile, such as `../x` or an absolute path. Validate every
   name and choose every export path yourself. `export` takes an absolute path and never

@@ -14,7 +14,7 @@ mod sendme_tests;
 mod tests;
 
 pub use fetch::{BlobFetch, FetchEvent};
-pub use node::BlobNode;
+pub use node::{BlobNode, ImportProgress};
 pub use share::{BlobShare, ShareEvent};
 pub use ticket::{blob_hash_of_file, parse_blob_ticket, BlobTicketInfo};
 

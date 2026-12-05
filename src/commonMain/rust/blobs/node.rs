@@ -1,7 +1,10 @@
 use std::{
     collections::{hash_map::Entry, BTreeMap, HashMap},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, MutexGuard},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex, MutexGuard,
+    },
     time::Duration,
 };
 
@@ -149,6 +152,7 @@ pub(super) struct NodeInner {
     events: Arc<EventQueue>,
     live: Arc<LiveSlot>,
     fetches: Arc<Fetches>,
+    importing: ImportCounters,
     running: AsyncMutex<Option<Running>>,
     /// Closed when the teardown has finished, for a `shutdown` that finds it already begun.
     stopped: watch::Receiver<()>,
@@ -190,6 +194,27 @@ impl Drop for NodeInner {
         if let Some(running) = self.running.get_mut().take() {
             drop(self.spawn_teardown(running));
         }
+    }
+}
+
+/// How far the import behind a `serve` has got: `bytes` of the files' `total` bytes hashed.
+#[derive(uniffi::Record, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ImportProgress {
+    pub bytes: u64,
+    pub total: u64,
+}
+
+/// The running totals of the import under way, read by `BlobNode::import_progress`.
+#[derive(Default)]
+struct ImportCounters {
+    bytes: AtomicU64,
+    total: AtomicU64,
+}
+
+impl ImportCounters {
+    fn start(&self, total: u64) {
+        self.bytes.store(0, Ordering::Relaxed);
+        self.total.store(total, Ordering::Relaxed);
     }
 }
 
@@ -251,6 +276,17 @@ impl BlobNode {
             inner.events.clone(),
             inner.live.clone(),
         )))
+    }
+
+    /// How far the import behind the latest `serve` has got, for showing progress while that
+    /// call is still running. Both numbers are 0 before the first `serve` has listed its files,
+    /// and `bytes` equals `total` once it has returned. The store reports its progress when it
+    /// chooses, so `bytes` can move in large steps.
+    pub fn import_progress(&self) -> ImportProgress {
+        ImportProgress {
+            bytes: self.inner.importing.bytes.load(Ordering::Relaxed),
+            total: self.inner.importing.total.load(Ordering::Relaxed),
+        }
     }
 
     /// Stops the router and the store. Does not delete `store_dir`. A live share stops with it,
@@ -338,6 +374,7 @@ impl BlobNode {
                 events,
                 live,
                 fetches: Arc::default(),
+                importing: ImportCounters::default(),
                 running: AsyncMutex::new(Some(Running {
                     router,
                     events_task,
@@ -477,9 +514,19 @@ impl NodeInner {
         &self,
         paths: Vec<String>,
     ) -> Result<(String, BlobListing, TempTag), IrohError> {
-        let sources = tokio::task::spawn_blocking(move || collect_sources(&paths))
-            .await
-            .map_err(with_cause)??;
+        let (sources, total) = tokio::task::spawn_blocking(move || {
+            let sources = collect_sources(&paths)?;
+            // A file that cannot be measured fails its own import below, with a better error.
+            let total = sources
+                .iter()
+                .map(|(_, path)| path.metadata().map_or(0, |m| m.len()))
+                .sum::<u64>();
+            Ok::<_, IrohError>((sources, total))
+        })
+        .await
+        .map_err(with_cause)??;
+        let counters = &self.importing;
+        counters.start(total);
         let store = self.blobs.store();
 
         let mut imported = n0_future::stream::iter(sources)
@@ -495,10 +542,25 @@ impl NodeInner {
                         .stream()
                         .await;
                     let mut size = 0;
+                    // How much of this file the counters already hold.
+                    let mut counted = 0;
                     loop {
                         match stream.next().await {
                             Some(AddProgressItem::Size(s)) => size = s,
-                            Some(AddProgressItem::Done(tag)) => break Ok((name, tag, size)),
+                            Some(AddProgressItem::OutboardProgress(offset)) => {
+                                if offset > counted {
+                                    counters
+                                        .bytes
+                                        .fetch_add(offset - counted, Ordering::Relaxed);
+                                    counted = offset;
+                                }
+                            }
+                            Some(AddProgressItem::Done(tag)) => {
+                                counters
+                                    .bytes
+                                    .fetch_add(size.saturating_sub(counted), Ordering::Relaxed);
+                                break Ok((name, tag, size));
+                            }
                             Some(AddProgressItem::Error(e)) => {
                                 let cause = with_cause(e);
                                 break Err(IrohError::msg(format!(
